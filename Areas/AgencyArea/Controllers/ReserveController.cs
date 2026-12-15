@@ -1,3 +1,4 @@
+using System.Security.Claims;
 using Application.Data;
 using Application.Services;
 using Application.Services.MrShooferORS;
@@ -54,12 +55,18 @@ namespace Application.Areas.AgencyArea
     }
 
 
-    public async Task<IActionResult> Reservetrip(string tripcode)
+    public async Task<IActionResult> Reservetrip(string tripcode, string? otaAuth)
     {
 
       if (string.IsNullOrEmpty(tripcode))
         return BadRequest();
 
+      // Only when the OTA handoff is present and the visitor is not already signed in.
+      // A missing or invalid token leaves the guest page exactly as it is.
+      if (User?.Identity?.IsAuthenticated != true && !string.IsNullOrWhiteSpace(otaAuth))
+      {
+        await TryAuthorizePanelAsync(otaAuth, tripcode);
+      }
 
       ViewData["ReservationId"] = tripcode;
 
@@ -123,14 +130,20 @@ namespace Application.Areas.AgencyArea
     [HttpPost]
     public async Task<IActionResult> Reservetrip(ReserveInfoViewModel viewmodel)
     {
-      // Check if user is authenticated before allowing reservation
+      // The OTA panel signs the seller's identity username. Match that username
+      // to the agency account instead of asking the seller to log in again.
       if (!User.Identity.IsAuthenticated)
       {
-        // Save the form data in TempData before redirecting to login
-        viewmodel.Companions = NormalizeCompanions(viewmodel.Companions);
-        TempData["SavedReserveData"] = JsonConvert.SerializeObject(viewmodel);
-        var returnUrl = Url.Action("Reservetrip", "Reserve", new { tripcode = viewmodel.TripCode, area = "AgencyArea" });
-        return Json(new { requiresAuth = true, returnUrl = returnUrl });
+        var otaAuth = Request.Form["otaAuth"].ToString();
+        if (string.IsNullOrWhiteSpace(otaAuth))
+          otaAuth = Request.Query["otaAuth"].ToString();
+        if (string.IsNullOrWhiteSpace(otaAuth) || !await TryAuthorizePanelAsync(otaAuth, viewmodel.TripCode))
+        {
+          viewmodel.Companions = NormalizeCompanions(viewmodel.Companions);
+          TempData["SavedReserveData"] = JsonConvert.SerializeObject(viewmodel);
+          var returnUrl = Url.Action("Reservetrip", "Reserve", new { tripcode = viewmodel.TripCode, area = "AgencyArea" });
+          return Json(new { requiresAuth = true, returnUrl = returnUrl });
+        }
       }
 
       viewmodel.Companions = NormalizeCompanions(viewmodel.Companions);
@@ -234,7 +247,13 @@ namespace Application.Areas.AgencyArea
     {
       if (!User.Identity.IsAuthenticated)
       {
-        return Json(new { requiresAuth = true, returnUrl = Url.Action("Reservetrip", "Reserve", new { tripcode = viewModel.TripCode }) });
+        var otaAuth = Request.Form["otaAuth"].ToString();
+        if (string.IsNullOrWhiteSpace(otaAuth))
+          otaAuth = Request.Query["otaAuth"].ToString();
+        if (string.IsNullOrWhiteSpace(otaAuth) || !await TryAuthorizePanelAsync(otaAuth, viewModel.TripCode))
+        {
+          return Json(new { requiresAuth = true, returnUrl = Url.Action("Reservetrip", "Reserve", new { tripcode = viewModel.TripCode }) });
+        }
       }
 
       if (!ModelState.IsValid)
@@ -752,6 +771,48 @@ namespace Application.Areas.AgencyArea
 
       _commissionPercent = agency.Commission;
       return agency.Commission;
+    }
+
+    /// <summary>
+    /// Accepts the OTA handoff only. An already signed-in agency user is left untouched.
+    /// A missing or invalid token returns false and does not change the user or the API key.
+    /// </summary>
+    private async Task<bool> TryAuthorizePanelAsync(string? otaAuth, string? tripCode)
+    {
+      if (User?.Identity?.IsAuthenticated == true)
+      {
+        return true;
+      }
+
+      if (!OtaPanelHandoff.TryReadUserName(configuration["OtaPanel:HandoffSecret"], otaAuth, tripCode, out var userName))
+      {
+        return false;
+      }
+
+      var identityUser = await _userManager.FindByNameAsync(userName);
+      if (identityUser == null)
+      {
+        return false;
+      }
+
+      agency = context.Agencies.FirstOrDefault(a => a.IdentityUserId == identityUser.Id)
+               ?? context.Agencies.FirstOrDefault(a => a.IdentityUser == identityUser);
+      if (agency == null || string.IsNullOrWhiteSpace(agency.ORSAPI_token))
+      {
+        return false;
+      }
+
+      var claims = new ClaimsIdentity(
+        new[]
+        {
+          new Claim(ClaimTypes.NameIdentifier, identityUser.Id),
+          new Claim(ClaimTypes.Name, identityUser.UserName ?? userName)
+        },
+        "OtaPanelHandoff");
+      HttpContext.User = new ClaimsPrincipal(claims);
+      apiclient.SetSellerApiKey(agency.ORSAPI_token);
+      _commissionPercent = null;
+      return true;
     }
 
     public override void OnActionExecuting(ActionExecutingContext context)
